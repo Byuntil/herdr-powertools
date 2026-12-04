@@ -161,6 +161,8 @@ export default class Spaces extends View {
     this.lastKey = {}; // space -> its key the last time its git was known
     this.readySince = {}; // machine -> since when its layout has been readable
     this.unplaced = false; // a space is waiting for its git before it's put in the folders
+    this.targets = new Map(); // machine ("" here) -> JSON of its space ids as last settled in the sidebar
+    this.syncing = new Map(); // machine ("" here) -> when a real-order sync was last tried
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
@@ -518,8 +520,11 @@ export default class Spaces extends View {
   }
 
   orderingDue(now) {
-    return this.ordering && now - this.ordering.at >= 1000
-      && this.ordering.machines.every(name => machines().some(m => m.name === name && m.layout === "ready"));
+    if (!this.syncing) return false;
+    for (const [mk, at] of this.syncing) {
+      if (now - at >= 1000 && machines().some((m) => (m.name ?? "") === mk && m.layout === "ready")) return true;
+    }
+    return false;
   }
 
   // The sidebar top to bottom, from the folders' model: [{ r, kids }] for a space and the worktree
@@ -609,29 +614,58 @@ export default class Spaces extends View {
     }
 
     // The real order: the sidebar's, within each machine's block. Simulate the batch so later
-    // indexes include earlier moves. An attempted write can lose a sync conflict: allow the echo
-    // to settle before retrying.
+    // indexes include earlier moves. Write a machine's order only when this screen's own order for
+    // it changes, never because the real order changed (e.g. another screen writing): each screen
+    // keeps its own "space.folders", so reacting to real-order changes would loop. A move refused
+    // because that machine's layout was not ready is retried once after 1 s; a write that later
+    // loses a sync conflict is not retried (the other screen's layout wins).
     const flat = [];
     for (const e of top) for (const n of e.f ? e.members : [e]) flat.push(n.r, ...n.kids);
     const emitted = new Set(flat.map((r) => r.w.id));
     for (const r of list) if (!emitted.has(r.w.id)) flat.push(r);
-    const order = sp.map(w => w.id);
-    const target = [...new Set(sp.map((w) => w.machine ?? null))]
-      .flatMap((on) => flat.filter((r) => (r.w.machine ?? null) === on).map((r) => r.w.id));
-    const key = JSON.stringify([order, target, machines()]);
-    if (order.every((id, i) => id === target[i])) {
-      this.ordering = null;
-    } else if (this.ordering?.key !== key || this.orderingDue(Date.now())) {
-      const moved = new Set();
-      this.ordering = { key, at: Date.now(), machines: [] };
+    this.targets ??= new Map();
+    this.syncing ??= new Map();
+    const readySet = new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name ?? ""));
+    const blocks = [...new Set(sp.map((w) => w.machine ?? null))];
+    const blockSet = new Set(blocks.map((on) => on ?? ""));
+    for (const mk of this.syncing.keys()) if (!blockSet.has(mk) && readySet.has(mk)) this.syncing.delete(mk);
+    const runMachines = new Set();
+    for (const on of blocks) {
+      const mk = on ?? "";
+      const own = list.filter((r) => (r.w.machine ?? null) === on);
+      const have = own.map((r) => r.w.id);
+      const want = flat.filter((r) => (r.w.machine ?? null) === on).map((r) => r.w.id);
+      const matches = have.length === want.length && have.every((id, i) => id === want[i]);
+      const settled = readySet.has(mk) && own.every((r) => model.has(m, r.w.id) && (!loc(r.w).cwd || loc(r.w).key in this.git));
+      let changed = false;
+      if (settled) {
+        const wantKey = JSON.stringify(want);
+        if (wantKey !== this.targets.get(mk)) {
+          this.targets.set(mk, wantKey);
+          changed = true;
+        }
+      }
+      if (matches) {
+        this.syncing.delete(mk);
+      } else if (changed) {
+        this.syncing.set(mk, now);
+        runMachines.add(on);
+      } else if (settled && this.syncing.has(mk) && now - this.syncing.get(mk) >= 1000) {
+        this.syncing.delete(mk);
+        runMachines.add(on);
+      }
+    }
+    const order = sp.map((w) => w.id);
+    if (runMachines.size) {
+      const target = blocks.flatMap((on) => runMachines.has(on)
+        ? flat.filter((r) => (r.w.machine ?? null) === on).map((r) => r.w.id)
+        : sp.filter((w) => (w.machine ?? null) === on).map((w) => w.id));
       for (let i = 0; i < target.length; i++) {
         const from = order.indexOf(target[i]);
         if (from === i) continue;
         run("space.move", { id: target[i], index: i + 1 });
-        moved.add(byId.get(target[i]).w.machine ?? null);
         order.splice(i, 0, order.splice(from, 1)[0]);
       }
-      this.ordering.machines = [...moved];
     }
     return top;
   }
