@@ -227,8 +227,8 @@ test("two screens with differing orders converge without looping on start, open,
   a.panel.arrange();
   b.panel.arrange();
   b.panel.arrange();
-  assert.ok(a.moves.length <= 2);
-  assert.ok(b.moves.length <= 2);
+  // It opened last, where both sidebars put it: no screen moves anything.
+  assert.equal(a.moves.length + b.moves.length, 0);
   const afterOpenA = a.moves.length;
   const afterOpenB = b.moves.length;
   for (let i = 0; i < 5; i++) {
@@ -240,7 +240,7 @@ test("two screens with differing orders converge without looping on start, open,
   assert.equal(a.moves.length, afterOpenA);
   assert.equal(b.moves.length, afterOpenB);
 
-  // Passive change (a space closes): each screen writes at most once, then both go quiet.
+  // Passive change (a space closes): closing leaves nothing to move on either screen.
   a.moves.length = 0;
   b.moves.length = 0;
   live.splice(live.findIndex(w => w.id === "box/docs"), 1);
@@ -248,6 +248,7 @@ test("two screens with differing orders converge without looping on start, open,
   a.panel.arrange();
   b.panel.arrange();
   b.panel.arrange();
+  assert.equal(a.moves.length + b.moves.length, 0);
   const afterCloseA = a.moves.length;
   const afterCloseB = b.moves.length;
   for (let i = 0; i < 5; i++) {
@@ -259,9 +260,11 @@ test("two screens with differing orders converge without looping on start, open,
   assert.equal(a.moves.length, afterCloseA);
   assert.equal(b.moves.length, afterCloseB);
 
-  // Drag on A: A writes, B stays completely silent.
+  // Drag on A: A moves only the dragged space, B stays completely silent, and the rest keeps the
+  // order it had.
   a.moves.length = 0;
   b.moves.length = 0;
+  const beforeDrag = live.map(w => w.id);
   a.panel.drop(
     { kind: "space", id: "box/web", kids: [], on: "box" },
     { on: "space", id: "box/worker", folder: null, pos: "before" },
@@ -271,9 +274,50 @@ test("two screens with differing orders converge without looping on start, open,
   b.panel.arrange();
   b.advance(1500);
   b.panel.arrange();
-  assert.ok(a.moves.length > 0);
+  assert.deepEqual(a.moves.map(([, args]) => args.id), ["box/web"]);
   assert.equal(b.moves.length, 0);
-  assert.deepEqual(live.map(w => w.id), ["box/web", "box/worker", "box/api"]);
+  assert.deepEqual(live.map(w => w.id), ["box/web", ...beforeDrag.filter(id => id !== "box/web")]);
+});
+
+test("with two screens, a space opening later moves alone and keeps a drag made on the other screen", () => {
+  const live = [
+    { id: "box/api", machine: "box", name: "api", folder: "/srv/api" },
+    { id: "box/web", machine: "box", name: "web", folder: "/srv/web" },
+    { id: "box/worker", machine: "box", name: "worker", folder: "/srv/worker" },
+  ];
+  // Both screens start already matching the real order, with different sidebars from then on.
+  const a = setup({ root: ["box/api", "box/web", "box/worker"], live });
+  const b = setup({ root: ["box/api", "box/web", "box/worker"], live });
+  a.panel.arrange();
+  b.panel.arrange();
+  assert.equal(a.moves.length + b.moves.length, 0);
+
+  // A drags worker to the top: one move.
+  a.panel.drop(
+    { kind: "space", id: "box/worker", kids: [], on: "box" },
+    { on: "space", id: "box/api", folder: null, pos: "before" },
+  );
+  a.panel.arrange();
+  b.panel.arrange();
+  assert.deepEqual(live.map(w => w.id), ["box/worker", "box/api", "box/web"]);
+  assert.equal(a.moves.length, 1);
+  assert.equal(b.moves.length, 0);
+
+  // A space opens (last, as Herdr puts it); B's sidebar files it right after api. B moves only it,
+  // so A's drag stays.
+  b.model.save({ ...b.model.load(), root: ["box/api", "box/docs", "box/web", "box/worker"] });
+  live.push({ id: "box/docs", machine: "box", name: "docs", folder: "/srv/docs" });
+  a.syncGit();
+  b.syncGit();
+  for (let i = 0; i < 3; i++) {
+    a.panel.arrange();
+    b.panel.arrange();
+    a.advance(1500);
+    b.advance(1500);
+  }
+  assert.deepEqual(b.moves.map(([, args]) => args.id), ["box/docs"]);
+  assert.equal(a.moves.length, 1);
+  assert.deepEqual(live.map(w => w.id), ["box/worker", "box/api", "box/docs", "box/web"]);
 });
 
 test("a refused move retries once after 1 s and then stops instead of looping", () => {

@@ -133,6 +133,31 @@ export function tone(t, status) {
   return t[status] ?? t.unknown;
 }
 
+// The spaces of `want` that a write from order `from` moves: not those that keep their order, and
+// not new spaces at the end, since Herdr opens a new space last. With no `from` (start), all.
+function moving(from, want) {
+  if (!from) return new Set(want);
+  const kept = keptInOrder(from.filter((id) => want.includes(id)), want);
+  const old = new Set(from);
+  let end = want.length;
+  while (end > 0 && !old.has(want[end - 1])) end--;
+  return new Set(want.filter((id, k) => k < end && !kept.has(id)));
+}
+
+// The ids of `a` that keep their order in `b`: a longest common subsequence of the two.
+function keptInOrder(a, b) {
+  const len = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+  for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--)
+    len[i][j] = a[i] === b[j] ? len[i + 1][j + 1] + 1 : Math.max(len[i + 1][j], len[i][j + 1]);
+  const kept = new Set();
+  for (let i = 0, j = 0; i < a.length && j < b.length;) {
+    if (a[i] === b[j]) { kept.add(a[i]); i++; j++; }
+    else if (len[i + 1][j] >= len[i][j + 1]) i++;
+    else j++;
+  }
+  return kept;
+}
+
 export default class Spaces extends View {
   init(_props, cx) {
     // Opened by itself as a popup or a dialog: the menu, the naming prompt.
@@ -162,7 +187,7 @@ export default class Spaces extends View {
     this.readySince = {}; // machine -> since when its layout has been readable
     this.unplaced = false; // a space is waiting for its git before it's put in the folders
     this.targets = new Map(); // machine ("" here) -> JSON of its space ids as last settled in the sidebar
-    this.syncing = new Map(); // machine ("" here) -> when a real-order sync was last tried
+    this.syncing = new Map(); // machine ("" here) -> { at, from }: a real-order write tried at `at`, from order `from`
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
@@ -521,7 +546,7 @@ export default class Spaces extends View {
 
   orderingDue(now) {
     if (!this.syncing) return false;
-    for (const [mk, at] of this.syncing) {
+    for (const [mk, { at }] of this.syncing) {
       if (now - at >= 1000 && machines().some((m) => (m.name ?? "") === mk && m.layout === "ready")) return true;
     }
     return false;
@@ -613,12 +638,19 @@ export default class Spaces extends View {
       if (n) top.push(n);
     }
 
-    // The real order: the sidebar's, within each machine's block. Simulate the batch so later
-    // indexes include earlier moves. Write a machine's order only when this screen's own order for
-    // it changes, never because the real order changed (e.g. another screen writing): each screen
-    // keeps its own "space.folders", so reacting to real-order changes would loop. A move refused
-    // because that machine's layout was not ready is retried once after 1 s; a write that later
-    // loses a sync conflict is not retried (the other screen's layout wins).
+    // The real order: the sidebar's, within each machine's block. Write a machine's order only when
+    // this screen's own order for it changes, never because the real order changed (e.g. another
+    // screen writing): each screen keeps its own "space.folders", so reacting to real-order changes
+    // would loop. And write only what changed in this sidebar: the spaces that moved between its
+    // last order and the new one (a new space placed before older ones, a cd under a repo or into a
+    // folder, a drag) go right after the space above them, and the rest of the real order stays. A
+    // closed space or a new one at the end (Herdr opens it last) moves nothing. With one screen the real
+    // order is its last order, so this gives the sidebar's order exactly; with two, a change on one
+    // screen no longer rewrites the other's whole arrangement (and one another screen wrote before it
+    // quit stays until this screen starts again). On start there is no last order, so
+    // the whole block is written. A move refused because that machine's layout was not ready is
+    // retried once after 1 s; a write that later loses a sync conflict is not retried (the other
+    // screen's layout wins).
     const flat = [];
     for (const e of top) for (const n of e.f ? e.members : [e]) flat.push(n.r, ...n.kids);
     const emitted = new Set(flat.map((r) => r.w.id));
@@ -629,42 +661,55 @@ export default class Spaces extends View {
     const blocks = [...new Set(sp.map((w) => w.machine ?? null))];
     const blockSet = new Set(blocks.map((on) => on ?? ""));
     for (const mk of this.syncing.keys()) if (!blockSet.has(mk) && readySet.has(mk)) this.syncing.delete(mk);
-    const runMachines = new Set();
+    const runFrom = new Map(); // machine -> the order the write is from (null: write the whole block)
     for (const on of blocks) {
       const mk = on ?? "";
       const own = list.filter((r) => (r.w.machine ?? null) === on);
       const have = own.map((r) => r.w.id);
       const want = flat.filter((r) => (r.w.machine ?? null) === on).map((r) => r.w.id);
-      const matches = have.length === want.length && have.every((id, i) => id === want[i]);
       const settled = readySet.has(mk) && own.every((r) => model.has(m, r.w.id) && (!loc(r.w).cwd || loc(r.w).key in this.git));
+      const last = this.targets.get(mk);
       let changed = false;
       if (settled) {
         const wantKey = JSON.stringify(want);
-        if (wantKey !== this.targets.get(mk)) {
+        if (wantKey !== last) {
           this.targets.set(mk, wantKey);
           changed = true;
         }
       }
-      if (matches) {
+      // A write has landed when what it moves sits right after the space above it here (the block's
+      // start for the first): the rest may differ, written by another screen.
+      const landed = (from) => {
+        const moved = moving(from, want);
+        return want.every((id, k) => !moved.has(id) || have.indexOf(id) === (k > 0 ? have.indexOf(want[k - 1]) + 1 : 0));
+      };
+      const pending = this.syncing.get(mk);
+      if (changed) {
+        const from = last ? JSON.parse(last) : null;
+        if (!landed(from)) {
+          this.syncing.set(mk, { at: now, from });
+          runFrom.set(on, from);
+        } else this.syncing.delete(mk);
+      } else if (pending && landed(pending.from)) {
         this.syncing.delete(mk);
-      } else if (changed) {
-        this.syncing.set(mk, now);
-        runMachines.add(on);
-      } else if (settled && this.syncing.has(mk) && now - this.syncing.get(mk) >= 1000) {
+      } else if (settled && pending && now - pending.at >= 1000) {
         this.syncing.delete(mk);
-        runMachines.add(on);
+        runFrom.set(on, pending.from);
       }
     }
+    // Simulate the batch so later indexes include earlier moves.
     const order = sp.map((w) => w.id);
-    if (runMachines.size) {
-      const target = blocks.flatMap((on) => runMachines.has(on)
-        ? flat.filter((r) => (r.w.machine ?? null) === on).map((r) => r.w.id)
-        : sp.filter((w) => (w.machine ?? null) === on).map((w) => w.id));
-      for (let i = 0; i < target.length; i++) {
-        const from = order.indexOf(target[i]);
-        if (from === i) continue;
-        run("space.move", { id: target[i], index: i + 1 });
-        order.splice(i, 0, order.splice(from, 1)[0]);
+    for (const [on, from] of runFrom) {
+      const want = flat.filter((r) => (r.w.machine ?? null) === on).map((r) => r.w.id);
+      const moved = moving(from, want);
+      for (let k = 0; k < want.length; k++) {
+        const id = want[k];
+        if (!moved.has(id)) continue;
+        const was = order.indexOf(id);
+        order.splice(was, 1);
+        const at = k > 0 ? order.indexOf(want[k - 1]) + 1 : order.findIndex((x) => (byId.get(x).w.machine ?? null) === on);
+        order.splice(at < 0 ? was : at, 0, id);
+        if (at >= 0 && at !== was) run("space.move", { id, index: at + 1 });
       }
     }
     return top;
